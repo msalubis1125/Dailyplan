@@ -1,0 +1,17 @@
+[workspace]
+members = [
+  "crates/dailyplan-core",
+  "src-tauri",
+]
+resolver = "2"
+
+[profile.dev]
+# Cuts linker RAM footprint by 50-70% and accelerates incremental builds on 8 GB RAM.
+debug = 0
+incremental = true
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

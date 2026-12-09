@@ -1,0 +1,4 @@
+[build]
+# Hardware guardrail (ADR-06 / L-05): cap parallel rustc jobs to keep 8 GB RAM
+# safe and prevent CPU thermal spikes during local compilation.
+jobs = 2

@@ -1,0 +1,32 @@
+/target
+/dist
+/node_modules
+/src-tauri/target
+/src-tauri/gen
+
+# Compiled binaries & installers (never commit to Git)
+*.exe
+*.apk
+*.aab
+*.msi
+*.zip
+
+# Local databases & personal backups (never commit to Git)
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+dailyplan-backup-*.json
+
+# Secrets, environment files & Android signing keys
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.jks
+*.keystore
+
+.DS_Store
+Thumbs.db
