@@ -17,18 +17,35 @@ jobs:
           cache: "npm"
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK 27
+      - name: Configure pre-installed Android SDK & NDK
+        shell: bash
         run: |
-          sdkmanager --install "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(ls -d "$SDK_DIR"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+            "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"
+            NDK_DIR="$SDK_DIR/ndk/27.2.12479018"
+          fi
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$TOOLCHAIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$TOOLCHAIN/aarch64-linux-android24-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$TOOLCHAIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "Using ANDROID_HOME=$SDK_DIR"
+          echo "Using NDK_HOME=$NDK_DIR"
 
       - name: Setup Rust stable + Android aarch64 target
         uses: dtolnay/rust-toolchain@stable
@@ -38,12 +55,12 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run core tests before packaging
+      - name: Run core & UI tests
         run: |
           cargo test -p dailyplan-core
           npm test
 
-      - name: Initialize Tauri Android project (CI)
+      - name: Initialize Tauri Android project & apply Monogram D icon
         run: |
           npx tauri android init --ci
           npx tauri icon app-icon.png
@@ -51,9 +68,34 @@ jobs:
       - name: Build Android APK (aarch64)
         run: npx tauri android build --apk --target aarch64
 
-      - name: Upload Android APK artifact
+      - name: Sign release APK for direct Android sideloading
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          APK_IN="$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)"
+          echo "Found APK: $APK_IN"
+          mkdir -p apk-out
+          keytool -genkeypair -v \
+            -keystore apk-out/dailyplan.keystore \
+            -alias dailyplan \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass dailyplan123 -keypass dailyplan123 \
+            -dname "CN=DailyPlan, OU=Personal, O=DailyPlan, L=Local, S=Local, C=ID"
+          "$BUILD_TOOLS/zipalign" -f -v -p 4 "$APK_IN" apk-out/DailyPlan-aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks apk-out/dailyplan.keystore \
+            --ks-key-alias dailyplan \
+            --ks-pass pass:dailyplan123 \
+            --key-pass pass:dailyplan123 \
+            --out apk-out/DailyPlan-v0.3.0-android.apk \
+            apk-out/DailyPlan-aligned.apk
+          "$BUILD_TOOLS/apksigner" verify apk-out/DailyPlan-v0.3.0-android.apk
+          ls -lh apk-out/DailyPlan-v0.3.0-android.apk
+
+      - name: Upload signed Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: dailyplan-android-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: apk-out/DailyPlan-v0.3.0-android.apk
           retention-days: 14
