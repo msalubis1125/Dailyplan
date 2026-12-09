@@ -313,6 +313,7 @@ export interface PairingSessionInfo {
   localIps: LocalSubnetInterface[];
   listenPort: number;
   pairingPayload: string;
+  setupUrl: string;
 }
 
 export interface SyncStatusSnapshot {
@@ -320,6 +321,7 @@ export interface SyncStatusSnapshot {
   localIps: LocalSubnetInterface[];
   activePairingPin: string | null;
   activePairingExpiresAt: number | null;
+  androidApkPath?: string | null;
   peers: SyncPeerRecord[];
   recentLogs: SyncLogRecord[];
 }
@@ -554,6 +556,7 @@ export interface DailyPlanApi {
     portOverride?: number | null
   ): Promise<SyncRunResult>;
   removeSyncPeer(peerDeviceId: string): Promise<void>;
+  setAndroidApkPath(path: string): Promise<string | null>;
   exportBackupJson(): Promise<string>;
   importBackupJson(rawJson: string): Promise<BackupImportResult>;
   listCostItems(projectId?: string | null): Promise<PlanCostItemRecord[]>;
@@ -629,6 +632,7 @@ export const tauriApi: DailyPlanApi = {
       portOverride: portOverride ?? null,
     }),
   removeSyncPeer: (peerDeviceId) => invoke<void>("remove_sync_peer", { peerDeviceId }),
+  setAndroidApkPath: (path) => invoke<string | null>("set_android_apk_path", { path }),
   exportBackupJson: () => invoke<string>("export_backup_json"),
   importBackupJson: (rawJson) => invoke<BackupImportResult>("import_backup_json", { rawJson }),
   listCostItems: (projectId) =>

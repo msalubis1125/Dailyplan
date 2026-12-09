@@ -574,6 +574,7 @@ function createTestApi(): DailyPlanApi {
         ],
         listenPort: 47831,
         pairingPayload: "dailyplan://pair?ip=192.168.1.10&port=47831&pin=654321",
+        setupUrl: "http://192.168.1.10:47831/setup?pin=654321",
       };
     },
     async pairWithDevice(ip: string, port: number, _pin: string): Promise<SyncPeerRecord> {
@@ -617,6 +618,9 @@ function createTestApi(): DailyPlanApi {
     },
     async removeSyncPeer(peerDeviceId: string): Promise<void> {
       syncPeers = syncPeers.filter((p) => p.peerDeviceId !== peerDeviceId);
+    },
+    async setAndroidApkPath(): Promise<string | null> {
+      return null;
     },
     async exportBackupJson(): Promise<string> {
       return JSON.stringify({

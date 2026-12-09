@@ -368,6 +368,16 @@ fn remove_sync_peer(state: State<'_, AppState>, peer_device_id: String) -> Resul
 }
 
 #[tauri::command]
+fn set_android_apk_path(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Option<String>, String> {
+    lock_db(&state)?
+        .set_android_apk_path(&path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn export_backup_json(state: State<'_, AppState>) -> Result<String, String> {
     lock_db(&state)?
         .export_backup_json()
@@ -575,6 +585,7 @@ pub fn run() {
             pair_with_device,
             sync_with_peer,
             remove_sync_peer,
+            set_android_apk_path,
             export_backup_json,
             import_backup_json,
             list_cost_items,

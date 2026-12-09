@@ -663,6 +663,9 @@ export function createBrowserFallbackApi(): DailyPlanApi {
     async removeSyncPeer(): Promise<void> {
       return;
     },
+    async setAndroidApkPath(): Promise<string | null> {
+      return null;
+    },
     async exportBackupJson(): Promise<string> {
       return JSON.stringify(
         {

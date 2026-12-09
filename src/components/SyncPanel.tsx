@@ -1,8 +1,27 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
-import { KeyRound, Laptop, RefreshCw, ShieldCheck, Trash2, Wifi } from "lucide-react";
+import { KeyRound, Laptop, QrCode, RefreshCw, ShieldCheck, Smartphone, Trash2, Wifi } from "lucide-react";
+import QRCode from "qrcode";
 
 import { formatDateTime } from "../lib/dates";
 import { DailyPlanApi, PairingSessionInfo, SyncStatusSnapshot } from "../lib/ipc";
+
+function parsePairingLink(raw: string): { ip: string; port: number; pin: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const normalized = trimmed.startsWith("dailyplan://")
+      ? trimmed.replace("dailyplan://", "http://")
+      : trimmed;
+    const url = new URL(normalized);
+    const ip = url.searchParams.get("ip")?.trim() || url.hostname;
+    const port = Number.parseInt(url.searchParams.get("port") || url.port || "47831", 10) || 47831;
+    const pin = url.searchParams.get("pin")?.trim() || "";
+    if (!ip || pin.length !== 6) return null;
+    return { ip, port, pin };
+  } catch {
+    return null;
+  }
+}
 
 interface SyncPanelProps {
   api: DailyPlanApi;
@@ -12,12 +31,38 @@ interface SyncPanelProps {
 export function SyncPanel({ api, onDataChanged }: SyncPanelProps) {
   const [status, setStatus] = useState<SyncStatusSnapshot | null>(null);
   const [pairingInfo, setPairingInfo] = useState<PairingSessionInfo | null>(null);
+  const [qrSvg, setQrSvg] = useState<string>("");
+  const [quickPairInput, setQuickPairInput] = useState<string>("");
   const [peerIp, setPeerIp] = useState<string>("");
   const [peerPort, setPeerPort] = useState<string>("47831");
   const [pinInput, setPinInput] = useState<string>("");
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const targetUrl = pairingInfo?.setupUrl;
+    if (!targetUrl) {
+      setQrSvg("");
+      return;
+    }
+    let cancelled = false;
+    void QRCode.toString(targetUrl, {
+      type: "svg",
+      margin: 1,
+      width: 172,
+      color: { dark: "#103221", light: "#ffffff" },
+    })
+      .then((svg) => {
+        if (!cancelled) setQrSvg(svg);
+      })
+      .catch(() => {
+        if (!cancelled) setQrSvg("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pairingInfo?.setupUrl]);
 
   const load = useCallback(async () => {
     setError(null);
@@ -56,6 +101,31 @@ export function SyncPanel({ api, onDataChanged }: SyncPanelProps) {
       setPeerIp("");
       setPinInput("");
       setNotice(`Paired with ${paired.peerName} (AES-256-GCM key exchanged).`);
+      await load();
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleQuickPair = async (e: FormEvent) => {
+    e.preventDefault();
+    const parsed = parsePairingLink(quickPairInput);
+    if (!parsed) {
+      setError("Format kode Quick Pair tidak valid. Tempel tautan dailyplan://pair?ip=...&port=...&pin=...");
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    try {
+      const paired = await api.pairWithDevice(parsed.ip, parsed.port, parsed.pin);
+      setQuickPairInput("");
+      const syncRes = await api.syncWithPeer(paired.peerDeviceId).catch(() => null);
+      setNotice(
+        syncRes
+          ? `Terhubung & tersinkron otomatis dengan ${paired.peerName} (pushed ${syncRes.itemsPushed}, pulled ${syncRes.itemsPulled}).`
+          : `Paired with ${paired.peerName} (AES-256-GCM key exchanged).`
+      );
       await load();
       onDataChanged();
     } catch (err) {
@@ -141,21 +211,64 @@ export function SyncPanel({ api, onDataChanged }: SyncPanelProps) {
         </span>
       </div>
 
-      {/* Active Pairing PIN */}
+      {/* Active Pairing PIN & Smart Setup QR */}
       {(pairingInfo || status?.activePairingPin) && (
-        <div className="notice-banner" style={{ marginBottom: 14 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <ShieldCheck size={15} />
-            <strong>Pairing PIN: {pairingInfo?.pin ?? status?.activePairingPin}</strong>
-            <span>· Port {status?.listenPort ?? 47831}</span>
-          </div>
-          {pairingInfo?.pairingPayload && (
-            <div className="mono" style={{ marginTop: 4, fontSize: 11.5 }}>
-              {pairingInfo.pairingPayload}
-            </div>
+        <div className="qr-setup-card" style={{ marginBottom: 14 }}>
+          {qrSvg && (
+            <div
+              className="qr-code-frame"
+              aria-label="Mobile Setup QR Code"
+              dangerouslySetInnerHTML={{ __html: qrSvg }}
+            />
           )}
+          <div className="qr-setup-info">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <ShieldCheck size={15} />
+              <strong>Pairing PIN: {pairingInfo?.pin ?? status?.activePairingPin}</strong>
+              <span>· Port {status?.listenPort ?? 47831}</span>
+            </div>
+            <p className="meta-text" style={{ margin: "4px 0 6px" }}>
+              <QrCode size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
+              Scan QR ini dengan kamera HP di Wi-Fi / Hotspot yang sama untuk langsung mengunduh{" "}
+              <strong>APK Android</strong> &amp; menyalin kode <strong>Auto-Pair</strong>.
+            </p>
+            {pairingInfo?.setupUrl && (
+              <div className="mono" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
+                Setup URL: {pairingInfo.setupUrl}
+              </div>
+            )}
+            {pairingInfo?.pairingPayload && (
+              <div className="mono" style={{ marginTop: 3, fontSize: 11.5, wordBreak: "break-all" }}>
+                {pairingInfo.pairingPayload}
+              </div>
+            )}
+            <div className="meta-text" style={{ marginTop: 6 }}>
+              <Smartphone size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
+              {status?.androidApkPath
+                ? `APK siap diunduh: ${status.androidApkPath.split(/[\\/]/).pop()}`
+                : "Tips: letakkan file DailyPlan-v0.3.0-android.apk di samping DailyPlan.exe agar tombol Download APK aktif otomatis."}
+            </div>
+          </div>
         </div>
       )}
+
+      {/* 1-Tap Quick Pair (Paste Code from Setup QR page) */}
+      <form className="form-row" onSubmit={(e) => void handleQuickPair(e)} style={{ marginBottom: 12 }}>
+        <input
+          aria-label="Quick Pair Code"
+          className="text-input mono"
+          value={quickPairInput}
+          onChange={(e) => setQuickPairInput(e.target.value)}
+          placeholder="Tempel kode Auto-Pair (dailyplan://pair?ip=...&pin=...)"
+        />
+        <button
+          type="submit"
+          className="btn btn-primary"
+          disabled={!quickPairInput.trim()}
+        >
+          Quick Pair
+        </button>
+      </form>
 
       {/* Pair New Device Form */}
       <form className="form-grid-3" onSubmit={(e) => void handlePair(e)} style={{ marginBottom: 16 }}>

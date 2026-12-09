@@ -10,6 +10,7 @@ use crate::schema::{self, SCHEMA_VERSION};
 const KEY_DEVICE_ID: &str = "device_id";
 const KEY_DEVICE_NAME: &str = "device_name";
 const KEY_THEME_MODE: &str = "theme_mode";
+const KEY_ANDROID_APK_PATH: &str = "android_apk_path";
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -140,6 +141,76 @@ impl Database {
         Ok(self
             .get_setting(KEY_THEME_MODE)?
             .unwrap_or_else(|| "system".to_string()))
+    }
+
+    pub fn set_android_apk_path(&self, raw_path: &str) -> CoreResult<Option<String>> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            self.conn.execute(
+                "DELETE FROM app_settings WHERE key = ?1",
+                params![KEY_ANDROID_APK_PATH],
+            )?;
+            return self.resolve_android_apk_path();
+        }
+        let p = Path::new(trimmed);
+        let is_apk = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("apk"))
+            .unwrap_or(false);
+        if !is_apk {
+            return Err(CoreError::InvalidInput(
+                "file path must point to an .apk file".to_string(),
+            ));
+        }
+        if !p.is_file() {
+            return Err(CoreError::InvalidInput(format!(
+                "APK file not found at: {trimmed}"
+            )));
+        }
+        self.set_setting(KEY_ANDROID_APK_PATH, trimmed)?;
+        Ok(Some(trimmed.to_string()))
+    }
+
+    /// Returns the configured `.apk` path if valid, or auto-detects any `.apk`
+    /// placed beside `DailyPlan.exe` or in the current working directory.
+    pub fn resolve_android_apk_path(&self) -> CoreResult<Option<String>> {
+        if let Some(saved) = self.get_setting(KEY_ANDROID_APK_PATH)? {
+            let trimmed = saved.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+        let mut search_dirs = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                search_dirs.push(parent.to_path_buf());
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            if !search_dirs.contains(&cwd) {
+                search_dirs.push(cwd);
+            }
+        }
+        for dir in search_dirs {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                let mut apks: Vec<std::path::PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("apk"))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                apks.sort();
+                if let Some(found) = apks.pop() {
+                    return Ok(Some(found.to_string_lossy().to_string()));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn set_theme_mode(&self, mode: &str) -> CoreResult<String> {

@@ -35,6 +35,7 @@ pub struct PairingSessionInfo {
     pub local_ips: Vec<LocalSubnetInterface>,
     pub listen_port: u16,
     pub pairing_payload: String,
+    pub setup_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +45,8 @@ pub struct SyncStatusSnapshot {
     pub local_ips: Vec<LocalSubnetInterface>,
     pub active_pairing_pin: Option<String>,
     pub active_pairing_expires_at: Option<i64>,
+    #[serde(default)]
+    pub android_apk_path: Option<String>,
     pub peers: Vec<SyncPeerRecord>,
     pub recent_logs: Vec<SyncLogRecord>,
 }
@@ -181,6 +184,10 @@ impl LanSyncServer {
             "dailyplan://pair?ip={primary_ip}&port={}&pin={pin}",
             self.listen_port
         );
+        let setup_url = format!(
+            "http://{primary_ip}:{}/setup?pin={pin}",
+            self.listen_port
+        );
 
         Ok(PairingSessionInfo {
             pin,
@@ -188,6 +195,7 @@ impl LanSyncServer {
             local_ips,
             listen_port: self.listen_port,
             pairing_payload,
+            setup_url,
         })
     }
 
@@ -219,6 +227,7 @@ impl LanSyncServer {
             local_ips: list_private_ipv4_interfaces(),
             active_pairing_pin,
             active_pairing_expires_at,
+            android_apk_path: db.resolve_android_apk_path()?,
             peers: db.list_sync_peers()?,
             recent_logs: db.list_recent_sync_logs(10)?,
         })
@@ -458,8 +467,10 @@ fn handle_connection(
         return write_http_response(&mut stream, 400, "Bad Request", b"invalid request");
     }
     let (method, path) = (parts[0], parts[1]);
+    let route = path.split('?').next().unwrap_or(path);
 
     let mut content_length: usize = 0;
+    let mut host_header: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -472,6 +483,8 @@ fn handle_connection(
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("host") {
+                host_header = Some(v.trim().to_string());
             }
         }
     }
@@ -485,7 +498,80 @@ fn handle_connection(
         reader.read_exact(&mut body)?;
     }
 
-    match (method, path) {
+    match (method, route) {
+        ("GET", "/setup") => {
+            let (device_name, apk_info) = {
+                let Ok(guard) = db.lock() else {
+                    return write_http_response(&mut stream, 500, "Internal Server Error", b"db lock");
+                };
+                let name = guard
+                    .get_device_name()
+                    .unwrap_or_else(|_| "DailyPlan Desktop".to_string());
+                let apk = guard.resolve_android_apk_path().ok().flatten();
+                (name, apk)
+            };
+            let active_pin = {
+                let now = now_utc_ms();
+                pairing
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().filter(|s| s.expires_at_ms > now).map(|s| s.pin.clone()))
+            };
+            let local_addr = stream.local_addr().ok();
+            let host_str = host_header.unwrap_or_else(|| {
+                local_addr
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_SYNC_PORT}"))
+            });
+            let (host_ip, host_port) = host_str
+                .rsplit_once(':')
+                .map(|(h, p)| (h.to_string(), p.to_string()))
+                .unwrap_or_else(|| (host_str.clone(), DEFAULT_SYNC_PORT.to_string()));
+            let html = render_mobile_setup_html(
+                &device_name,
+                &host_ip,
+                &host_port,
+                active_pin.as_deref(),
+                apk_info.as_deref(),
+            );
+            write_http_typed_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+            )
+        }
+        ("GET", "/download/android.apk") => {
+            let apk_path = {
+                let Ok(guard) = db.lock() else {
+                    return write_http_response(&mut stream, 500, "Internal Server Error", b"db lock");
+                };
+                guard.resolve_android_apk_path().ok().flatten()
+            };
+            let Some(path_str) = apk_path else {
+                return write_http_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    b"APK file not configured on laptop",
+                );
+            };
+            let Ok(mut file) = std::fs::File::open(&path_str) else {
+                return write_http_response(&mut stream, 404, "Not Found", b"APK file unreadable");
+            };
+            let Ok(meta) = file.metadata() else {
+                return write_http_response(&mut stream, 500, "Internal Server Error", b"stat err");
+            };
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Disposition: attachment; filename=\"DailyPlan-android.apk\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                meta.len()
+            );
+            stream.write_all(header.as_bytes())?;
+            std::io::copy(&mut file, &mut stream)?;
+            stream.flush()
+        }
         ("GET", "/api/v1/ping") => {
             let Ok(guard) = db.lock() else {
                 return write_http_response(&mut stream, 500, "Internal Server Error", b"db lock");
@@ -696,13 +782,109 @@ fn write_http_response(
     reason: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
+    write_http_typed_response(stream, code, reason, "application/json", body)
+}
+
+fn write_http_typed_response(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn render_mobile_setup_html(
+    device_name: &str,
+    host_ip: &str,
+    host_port: &str,
+    active_pin: Option<&str>,
+    apk_path: Option<&str>,
+) -> String {
+    let safe_name = html_escape(device_name);
+    let apk_block = if let Some(path) = apk_path {
+        let size_mb = std::fs::metadata(path)
+            .map(|m| format!("{:.1} MB", m.len() as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|_| "APK".to_string());
+        format!(
+            r#"<a class="btn primary" href="/download/android.apk">Download DailyPlan Android ({size_mb})</a>
+            <p class="hint">Unduh langsung dari laptop via Wi-Fi lokal (0 kuota internet), lalu ketuk <b>Install</b>.</p>"#
+        )
+    } else {
+        r#"<div class="warn">File <code>.apk</code> belum diletakkan di folder <code>DailyPlan.exe</code> laptop. Letakkan file <code>DailyPlan-v0.3.0-android.apk</code> di samping <code>DailyPlan.exe</code> lalu refresh halaman ini.</div>"#.to_string()
+    };
+
+    let pair_block = if let Some(pin) = active_pin {
+        let payload = format!("dailyplan://pair?ip={host_ip}&port={host_port}&pin={pin}");
+        format!(
+            r#"<div class="code-box" id="pairCode">{payload}</div>
+            <button class="btn" type="button" onclick="copyCode()">Salin Kode Auto-Pair</button>
+            <p class="hint" id="copyMsg">Buka aplikasi <b>dailyPlan</b> di HP → <b>Settings → LAN Sync</b> → tempel di kotak <b>Quick Pair</b> untuk langsung terhubung &amp; sync!</p>"#
+        )
+    } else {
+        r#"<div class="warn">PIN Pairing belum aktif atau sudah kedaluwarsa (berlaku 2 menit). Klik <b>Show Pairing PIN &amp; QR</b> di laptop lalu scan ulang.</div>"#.to_string()
+    };
+
+    format!(
+        r##"<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>dailyPlan · Setup Android</title>
+<style>
+  body{{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f4f7f5;color:#0f172a;padding:20px}}
+  .wrap{{max-width:440px;margin:0 auto;display:flex;flex-direction:column;gap:14px}}
+  .brand{{display:flex;align-items:center;gap:10px;font-weight:700;font-size:20px}}
+  .card{{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;box-shadow:0 2px 8px rgba(15,23,42,.04)}}
+  h2{{margin:0 0 8px;font-size:15px}}
+  .btn{{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;padding:12px 14px;border-radius:10px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-weight:600;font-size:14px;cursor:pointer}}
+  .btn.primary{{background:#1f6f4a;border-color:#1f6f4a;color:#fff}}
+  .code-box{{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px;margin-bottom:10px}}
+  .hint{{margin:10px 0 0;font-size:12.5px;color:#475569;line-height:1.45}}
+  .warn{{font-size:12.5px;color:#92400e;background:#fef3c7;border:1px solid #fde68a;border-radius:8px;padding:10px;line-height:1.45}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">
+    <svg width="28" height="28" viewBox="0 0 64 64" fill="none"><path d="M12 13 H33 C45.7 13 54 21.5 54 32 C54 42.5 45.7 51 33 51 H12" stroke="#1F6F4A" stroke-width="8.5" stroke-linecap="round"/><path d="M12 26.2 H36.5" stroke="#1F6F4A" stroke-width="7.8" stroke-linecap="round"/><path d="M12 37.8 H36.5" stroke="#1F6F4A" stroke-width="7.8" stroke-linecap="round"/></svg>
+    <span>dailyPlan · Setup HP</span>
+  </div>
+  <div class="card">
+    <h2>1. Pasang Aplikasi Android</h2>
+    {apk_block}
+  </div>
+  <div class="card">
+    <h2>2. Hubungkan ke {safe_name}</h2>
+    {pair_block}
+  </div>
+</div>
+<script>
+function copyCode(){{
+  var el=document.getElementById('pairCode');
+  if(!el) return;
+  if(navigator.clipboard){{navigator.clipboard.writeText(el.textContent).then(function(){{document.getElementById('copyMsg').innerHTML='<b>Kode disalin!</b> Sekarang buka aplikasi dailyPlan → Settings → LAN Sync → tempel di kotak Quick Pair.';}});}}
+}}
+</script>
+</body>
+</html>"##
+    )
 }
 
 fn http_post_json(ip: IpAddr, port: u16, path: &str, body: &[u8]) -> CoreResult<(u16, Vec<u8>)> {
